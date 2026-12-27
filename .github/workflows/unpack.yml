@@ -1,4 +1,4 @@
-name: Unpack
+name: Test
 on:
   push:
     paths: [".github/workflows/unpack.yml"]
@@ -10,12 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          curl -sSLf -o /tmp/p.zip "https://drive.google.com/uc?export=download&id=1p_ejHiOYedYWibt6dz4C5uwfQD2OW2DF"
-          echo "f6d7e295be146f5b6ab9dd0778eab16b8b9096745aa146fd247c772f5478fea9  /tmp/p.zip" | sha256sum -c -
-          unzip -q /tmp/p.zip -d /tmp/p
-          cp /tmp/p/ignou-auto-videos/*.* .
-          git config user.name "ignou-bot"
-          git config user.email "bot@users.noreply.github.com"
-          git add main.py make_video.py setup.sh sheet-script.gs README.md
-          git commit -m "Add video system"
-          git push
+          pip install -q requests
+          for c in "BPAC 134" "BEVAE 181" "BSOE 146" "BCOS 186" "BPCS 183"; do python3 -c "import main,sys; main.papers(sys.argv[1])" "$c"; done 2>&1 | tee test-result.txt
+          git config user.name "ignou-bot"; git config user.email "bot@users.noreply.github.com"
+          git add test-result.txt && git commit -m "Paper download test" && git push
