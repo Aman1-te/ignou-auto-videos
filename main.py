@@ -19,15 +19,23 @@ def log(*a): print(*a, flush=True)
 def fmt(t): return t.strftime('%d %b %Y, %I:%M %p')
 
 # ---------- Google Sheet (through the Apps Script in the sheet) ----------
+WEBAPP = 'https://script.google.com/macros/s/AKfycbxbdW3Fi_NN6G9ostC6MTrl5GSBxP3ILFzpj7doQ75RjvP9DKVKPKW1eIeLXd-vL1ur/exec'
+def sheet_key():
+    k = os.environ['SHEET_URL'].strip().split('key=')[-1]
+    if os.environ.get('GITHUB_ACTIONS'): print('::add-mask::' + k, flush=True)
+    return k
 def sheet_read():
-    r = requests.get(os.environ['SHEET_URL'], timeout=60); r.raise_for_status(); d = r.json()
+    for i in range(3):
+        try: d = requests.get(WEBAPP, params={'key': sheet_key()}, timeout=60).json(); break
+        except Exception as x: log('sheet read:', type(x).__name__); time.sleep(5)
+    else: raise SystemExit('Sheet nahi khuli. Apps Script ki deployment me "Who has access: Anyone" check karo.')
     if d.get('error'): raise SystemExit('Sheet: ' + d['error'])
     return d
 def sheet_write(cells=(), rows=()):
     if DRY: log('dry run, sheet not changed:', cells, rows); return
     for i in range(3):
         try:
-            r = requests.post(os.environ['SHEET_URL'], json={'cells': list(cells), 'log': list(rows)}, timeout=60)
+            r = requests.post(WEBAPP, params={'key': sheet_key()}, json={'cells': list(cells), 'log': list(rows)}, timeout=60)
             if r.ok and r.json().get('ok'): return
             log('sheet write:', r.text[:200])
         except Exception as x: log('sheet write:', type(x).__name__)
