@@ -35,7 +35,7 @@ h1{{font-size:156px;font-weight:800}}h2{{font-size:84px;font-weight:700}}h3{{fon
 .steps{{display:flex;flex-direction:column;gap:18px;margin-top:44px}}.n{{font-size:52px;font-weight:800;width:56px}}.step.now{{background:{C['accent']}}}
 .pill{{align-self:flex-start;background:{C['accent']};color:{C['dark']};font-weight:700;font-size:60px;padding:16px 44px;border-radius:20px}}
 .qn{{align-self:flex-start;background:{C['accent']};color:{C['dark']};font-weight:700;font-size:40px;padding:8px 32px;border-radius:16px;margin-bottom:24px}}.q{{font-size:64px;line-height:1.18}}
-.pts{{margin-top:40px;padding-left:52px;font-size:48px;display:flex;flex-direction:column;gap:22px}}.pts li::marker{{color:{C['accent']}}}
+.pts{{margin-top:34px;gap:14px;font-size:43px}}.pts .step{{padding:9px 36px}}.pts .n{{font-size:46px}}
 .src{{position:absolute;left:128px;bottom:92px;font-size:26px}}.off{{visibility:hidden}}
 .badge{{position:absolute;top:40px;right:48px;display:flex;align-items:center;gap:18px;background:{C['dark']};color:{C['light']};border:3px solid {C['accent']};border-radius:60px;padding:10px 32px 10px 14px;font-size:32px;font-weight:700}}
 .badge .m,.badge img{{width:60px;height:60px;border-radius:50%;object-fit:cover;background:{C['accent']};color:{C['dark']};display:flex;align-items:center;justify-content:center;font-size:32px;font-weight:800;padding-top:4px}}.badge img{{padding:0}}
@@ -64,7 +64,7 @@ def slide(s):
         o = 1 if n >= 3 else 0
         b = hd + f'<div class="sp"></div><p class="big" {r(o)}>{"<br>".join(map(e, s["lines"]))}</p><div class="sp"></div>' + (f'<p class="note" {r(o + 1)}>{e(s["note"])}</p>' if s.get('note') else '')
     elif t == 'qa':
-        b = f'<p class="qn">{e(s["heading"])}</p><h2 class="q">{e(s["question"])}</h2><ul class="pts">' + ''.join(f'<li {r(i + 1)}>{e(x)}</li>' for i, x in enumerate(s['points'])) + '</ul>'
+        b = f'<p class="qn">{e(s["heading"])}</p><h2 class="q">{e(s["question"])}</h2><div class="steps pts">' + ''.join(f'<div class="step" {r(i + 1)}><p class="n">{i + 1}</p><p>{e(x)}</p></div>' for i, x in enumerate(s['points'])) + '</div>'
     else: raise SystemExit(f'Unknown slide type: {t}')
     return f'<section class="{th}">{me}{b}{src}{badge()}</section>'
 
