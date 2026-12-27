@@ -1,0 +1,72 @@
+name: IGNOU videos
+
+on:
+  schedule:
+    - cron: "11 1,5,9,14,19 * * *"   # five checks a day; each makes at most one video and only when a slot is empty
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "1 = sirf video banao, upload mat karo"
+        default: "1"
+      topic:
+        description: "Course code ya topic (khaali = sheet se)"
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ignou-videos
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+      YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+      YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      SHEET_URL: ${{ secrets.SHEET_URL }}
+      SLOTS: "7,18"
+      DRY_RUN: ${{ github.event.inputs.dry_run || '0' }}
+      TOPIC: ${{ github.event.inputs.topic }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Is a video due?
+        id: gate
+        run: |
+          pip install -q requests google-api-python-client google-auth
+          python main.py check
+      - uses: actions/cache@v4
+        if: steps.gate.outputs.due == 'true'
+        with:
+          path: work/*v1.0*
+          key: kokoro-v1.0
+      - name: Install tools
+        if: steps.gate.outputs.due == 'true'
+        run: |
+          for i in 1 2 3; do sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg && break || sleep 10; done
+          bash setup.sh work
+      - name: Make and schedule one video
+        if: steps.gate.outputs.due == 'true'
+        run: python main.py
+      - name: Keep test video
+        if: github.event.inputs.dry_run == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-video
+          path: work/out/
+          retention-days: 5
+      - name: Keep the schedule alive
+        if: github.event_name == 'schedule'
+        run: |
+          [ "$(date +%d)" = "$(cat last-month-day.txt 2>/dev/null)" ] && exit 0
+          case "$(date +%d)" in 01|15) ;; *) exit 0 ;; esac
+          date +%d > last-month-day.txt
+          git config user.name "ignou-bot"; git config user.email "bot@users.noreply.github.com"
+          git add last-month-day.txt && git commit -qm "Still running" && git push || true
