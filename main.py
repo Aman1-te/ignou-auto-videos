@@ -10,6 +10,8 @@ SLOTS = [int(x) for x in os.environ.get('SLOTS', '7,18').split(',')]
 WORK = os.path.abspath(os.environ.get('WORK', 'work'))
 DRY = os.environ.get('DRY_RUN', '0') == '1'
 FORCE = os.environ.get('TOPIC', '').strip()
+SHORT = FORCE.lower().startswith('test ')          # topic "test BEVAE 181" makes a one-minute sample and never uploads
+if SHORT: FORCE, DRY = FORCE[5:].strip(), True
 GEM = 'https://generativelanguage.googleapis.com/v1beta/'
 UA = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130 Safari/537.36'}
 CODE = re.compile(r'\b(B[A-Z]{3,5})[ -]?(\d{3})\b')
@@ -214,7 +216,7 @@ def check(p):
             for t in s['say']:
                 if re.search(r'[0-9A-Za-z०-९]', t) or not t.strip(): bad.append(f'slide {i}: say must be Devanagari words only, no digits: {t[:60]}')
         w = sum(len(t.split()) for s in p['slides'] for t in s['say'])
-        if not 330 <= w <= 800: bad.append(f'say has {w} words in total, needs 450 to 600')
+        if not (60 if SHORT else 330) <= w <= (260 if SHORT else 800): bad.append(f'say has {w} words in total, needs 450 to 600')
         if p['slides'][0]['type'] != 'cover': bad.append('first slide must be cover')
         if len(p['title']) > 95: bad.append('title too long')
         for k in ('top', 'main', 'sub', 'pill'): p['thumbnail'][k]
@@ -239,6 +241,7 @@ def frames(cfg, *a):
     return subprocess.run([sys.executable, 'make_video.py', 'video.json', WORK, *a], capture_output=True, text=True)
 def write_script(prompt, pdfs, source):
     fix, p = '', None
+    if SHORT: prompt += '\nTHIS IS A SHORT SAMPLE. Ignore the slide count, the order and the word count above: exactly 4 slides (cover, cards, one qa with 3 points, closing dark statement) and 110 to 160 spoken words in total.'
     for i in range(4):
         p = gemini(prompt + fix, pdfs); bad = check(p)
         if not bad:
