@@ -5,7 +5,7 @@ import cv2, numpy as np, soundfile as sf
 
 V = json.load(open(sys.argv[1], encoding='utf-8')); W = os.path.abspath(sys.argv[2]); STILLS = '--stills' in sys.argv
 BASE = os.path.dirname(os.path.abspath(sys.argv[1]))
-B = V['brand']; SPEED = V.get('speed', 1.2); VOICE = V.get('voice', 'hm_omega'); FPS = 30
+B = V['brand']; SPEED = V.get('speed', 1.3); VOICE = V.get('voice', 'hm_omega'); FPS = 30
 C = {'dark': '#10243E', 'light': '#FAF6EC', 'accent': '#F2A922', 'card': '#FFFDF7', **B.get('colors', {})}
 OUT = os.path.join(W, 'out'); TMP = os.path.join(W, 'tmp'); os.makedirs(OUT, exist_ok=True); os.makedirs(TMP, exist_ok=True)
 e = html.escape
@@ -103,17 +103,25 @@ def speak():
     for a, s in enumerate(V['slides']):
         for i, t in enumerate(s['say']):
             if re.search(r'[0-9A-Za-z]', t): raise SystemExit(f'Slide {a + 1}: write numbers and English words in Devanagari in "say": {t}')
-            c = f"{TMP}/{hashlib.sha1(f'{t}|{SPEED}|{VOICE}|{FIX}'.encode()).hexdigest()}.wav"
+            c = f"{TMP}/{hashlib.sha1(f'{t}|{SPEED}|{VOICE}|{FIX}|v4'.encode()).hexdigest()}.wav"
             if not os.path.exists(c):
                 if K is None:
                     from kokoro_onnx import Kokoro
                     K = Kokoro(f'{W}/kokoro-v1.0.onnx', f'{W}/voices-v1.0.bin')
-                o = []
+                # Whole groups of sentences are spoken in one breath (the model takes about 500 sounds), so the voice flows.
+                g = ['']
                 for q in re.findall(r'[^।?!]+[।?!]?', t):
                     if not q.strip(): continue
-                    p = K.tokenizer.phonemize(q.strip(), 'hi')
+                    p = K.tokenizer.phonemize(q.strip(), 'hi').strip()
                     for x, y in FIX.items(): p = p.replace(x, y)
-                    w, sr = K.create(p, voice=VOICE, speed=SPEED, is_phonemes=True); o += [w, np.zeros(int(sr * .16), np.float32)]
+                    if g[-1] and len(g[-1]) + len(p) > 380: g.append('')
+                    g[-1] = (g[-1] + ' ' + p).strip()
+                o = []
+                for p in g:
+                    w, sr = K.create(p, voice=VOICE, speed=SPEED, is_phonemes=True, trim=False)
+                    k = np.where(np.abs(w) > .002)[0]; w = w[max(0, k[0] - int(sr * .08)):k[-1] + int(sr * .08)].copy() if len(k) else w
+                    f = min(len(w) // 2, int(sr * .01)); w[:f] *= np.linspace(0, 1, f); w[-f:] *= np.linspace(1, 0, f)
+                    o += [w, np.zeros(int(sr * .1), np.float32)]
                 sf.write(c, np.concatenate(o), sr)
             shutil.copy(c, f'{TMP}/s{a}_{i}.wav')
 
@@ -125,7 +133,7 @@ def render():
         p = subprocess.Popen(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', '1920x1080', '-r', str(FPS), '-i', '-', '-vf', 'scale=out_color_matrix=bt709', '-c:v', 'libx264', '-crf', '20', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', f + '.tmp.mp4'], stdin=subprocess.PIPE)
         for i in range(n):
             w, sr = sf.read(f'{TMP}/s{a}_{i}.wav', dtype='float32'); last = i == n - 1
-            lead = .2 if i == 0 else .04; tail = .1 + (.15 if last else 0) + (1.2 if last and a == len(V['slides']) - 1 else 0)
+            lead = .15 if i == 0 else .02; tail = .04 + (.14 if last else 0) + (1.2 if last and a == len(V['slides']) - 1 else 0)
             N = round((lead + len(w) / sr + tail) * FPS); buf = np.zeros(N * sr // FPS, np.float32); o = int(lead * sr); w = w[:len(buf) - o]; buf[o:o + len(w)] = w; A.append(buf)
             im = cv2.imread(f'{TMP}/s{a}_{i}.png')
             for x in range(N):
