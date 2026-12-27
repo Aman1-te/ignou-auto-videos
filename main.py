@@ -102,8 +102,8 @@ def gemini(prompt, pdfs=(), search=False, want_json=True):
     if search: body['tools'] = [{'google_search': {}}]
     elif want_json: body['generationConfig']['responseMimeType'] = 'application/json'
     why = ''
-    for turn in range(2):
-        for m in models():
+    for turn in range(5):
+        for m in list(models()):
             try: r = requests.post(f'{GEM}models/{m}:generateContent', json=body, headers={'x-goog-api-key': os.environ['GEMINI_API_KEY']}, timeout=300)
             except requests.RequestException as x: why = type(x).__name__; continue
             if r.ok:
@@ -114,8 +114,9 @@ def gemini(prompt, pdfs=(), search=False, want_json=True):
                     if not want_json: return t
                     try: return json.loads(re.sub(r'^```(?:json)?|```$', '', t.strip()).strip())
                     except ValueError: why = m + ': bad JSON'; continue
-            why = f'{m}: {r.status_code} {r.text[:120]}'; log('Gemini', why)
-        time.sleep(45)
+            why = f'{m}: {r.status_code} {r.text[:120]}'; log('Gemini', why.split('{')[0])
+            if r.status_code == 404: models().remove(m)
+        time.sleep(40 + 40 * turn)
     raise RuntimeError('Gemini did not answer: ' + why)
 
 # ---------- question papers ----------
@@ -163,15 +164,15 @@ def order(cs, slot):
 # ---------- script ----------
 RULES = """Write a YouTube video for the Hindi channel "IGNOU Important Questions". Answer with ONE JSON object only.
 {"title": str, "summary": str, "questions": [str], "tags": [str], "thumbnail": {"top": str, "main": str, "sub": str, "pill": str}, "ticker": [str, str], "slides": [ ... ]}
-SLIDES: 7 to 9, using these types. Every slide has "type", "chapter" (short) and "say" (list of strings); all but cover have "heading".
-- cover: "kicker", "title" (list of exactly 2 lines, max 16 characters each), "pill" (max 30 characters); say has 2 entries.
-- cards: "cards" (2 or 3 of {"h": max 26 chars, "lines": [1 or 2 strings, max 48 chars]}), optional "note" (max 60 chars); say has one entry per card, plus one if there is a note.
-- steps: "steps" (3 to 5 strings, max 55 chars); say has one entry per step.
-- statement: "lines" (2 or 3 strings, max 26 chars), optional "note" (max 65 chars), "theme": "dark" or "sun"; say has 2 entries.
-- qa: "heading" (like "Question 1"), "question" (max 95 chars), "points" (3 to 5 strings, max 60 chars); say has one entry for the question and then exactly one per point.
-"heading" max 34 characters. The last slide is a dark statement asking viewers to comment and subscribe.
+SLIDES: 7 to 9, using these types. Every slide has "type" and "chapter" (short); all but cover have "heading" (max 34 characters). Spoken text always sits next to what appears on screen at that moment.
+- cover: "kicker", "title" (list of exactly 2 lines, max 16 characters each), "pill" (max 30 characters), "say_title" (who this is for and what they get), "say_pill".
+- cards: "cards": 2 or 3 of {"h": max 24 chars, "big": optional, max 7 chars such as "3 hrs" or "31 Jan", "lines": [1 or 2 strings, max 45 chars], "say": spoken text for this card}; optional "note" (max 60 chars) with "say_note".
+- steps: "steps": 3 to 5 of {"text": max 52 chars, "say": spoken text}.
+- statement: "lines" (2 or 3 strings, max 26 chars), "theme": "dark" or "sun", "say_lines", "note" (max 65 chars), "say_note".
+- qa: "heading" (like "Question 1"), "question" (max 95 chars), "say_question", "points": 3 to 5 of {"text": max 52 chars, "say": spoken text}.
+The last slide is a dark statement asking viewers to comment and subscribe.
 TEXT ON SLIDES, title, summary, ticker: simple Hinglish in Roman script.
-"say": natural spoken Hindi in DEVANAGARI ONLY. No Latin letters and no digits at all: write numbers as words and English words by sound (फ़ॉर्म, एग्ज़ाम, इग्नू). End sentences with the danda. 450 to 600 words in total. Explain each point in 1 or 2 sentences so that a weak student can write the answer.
+Every field that starts with "say": natural spoken Hindi in DEVANAGARI ONLY. No Latin letters and no digits at all: write numbers as words and English words by sound (फ़ॉर्म, एग्ज़ाम, इग्नू). End sentences with the danda. 450 to 600 spoken words in total. Explain each point in 1 or 2 sentences so that a weak student can write the answer.
 The first sentence says who the video is for and what they get.
 "title": under 90 characters, starts with what students search. "summary": 3 or 4 sentences. "tags": 8 to 12. "thumbnail": top max 12, main max 20, sub max 24, pill max 18 characters.
 HONESTY: only facts you are sure of; leave out the rest. Never say 100%, guaranteed, pakka, confirm aayega or leaked. Do not write any web address. Do not claim to be IGNOU."""
@@ -181,16 +182,32 @@ def course_prompt(c, got):
 TOPIC: important questions for {c['code']} (sheet name: {c['name']}; if the papers print another name, use the papers' name). {ex}
 Attached are {len(got)} real IGNOU papers, in this order: {', '.join(g[0] for g in got)}.
 Find the questions or themes that repeat across THESE papers and choose the best 5 or 6. Say how often each came only as you count it here (for example "in paanch papers me teen baar"). If the paper is multiple choice, use its repeating themes and what to revise in each.
-Order: cover, one cards slide on the paper pattern exactly as printed (time, marks, how many to attempt), one qa slide per question with correct answer points, one steps slide for last-day revision, closing statement. Title starts with "{c['code']} Important Questions". "questions" lists the chosen questions."""
+Order: cover, one cards slide with 3 cards on the paper pattern exactly as printed (time, marks, how many to attempt, each with "big"), one qa slide per question with correct answer points, one sun statement with the most useful exam tip, closing dark statement. Title starts with "{c['code']} Important Questions". "questions" lists the chosen questions."""
+def norm(p):
+    """Puts the spoken lines in the order in which make_video.py reveals things."""
+    p = json.loads(json.dumps(p))
+    for s in p['slides']:
+        t = s['type']; S = lambda k: [str(s.pop(k, '') or '')]
+        if t == 'cover': s['say'] = S('say_title') + S('say_pill')
+        elif t == 'cards':
+            s['say'] = [str(c.pop('say', '') or '') for c in s['cards']]; n = S('say_note')
+            if s.get('note') and n[0]: s['say'] += n
+            else: s.pop('note', None)
+        elif t == 'steps': s['say'] = [str(x.get('say') or '') for x in s['steps']]; s['steps'] = [x['text'] for x in s['steps']]
+        elif t == 'statement': s['say'] = S('say_lines') + S('say_note')
+        elif t == 'qa': s['say'] = S('say_question') + [str(x.get('say') or '') for x in s['points']]; s['points'] = [x['text'] for x in s['points']]
+    return p
 def check(p):
     bad = []
+    try: p = norm(p)
+    except (KeyError, TypeError, AttributeError) as x: return [f'JSON shape is wrong: {type(x).__name__} {x}. Follow the slide fields exactly.']
     try:
         for i, s in enumerate(p['slides'], 1):
             n = {'cover': 2, 'cards': len(s.get('cards', [])) + bool(s.get('note')), 'steps': len(s.get('steps', [])), 'statement': 2, 'qa': 1 + len(s.get('points', []))}.get(s['type'])
             if n is None: bad.append(f'slide {i}: unknown type'); continue
             if s['type'] == 'cover':
                 if len(s['title']) != 2 or not s.get('kicker') or not s.get('pill'): bad.append(f'slide {i}: cover needs kicker, pill and 2 title lines')
-            elif not s.get('heading'): bad.append(f'slide {i}: heading missing')
+            elif not s.get('heading'): s['heading'] = s.get('chapter') or ''
             if s['type'] == 'qa' and not s.get('question'): bad.append(f'slide {i}: question missing')
             if s['type'] == 'statement' and not s.get('lines'): bad.append(f'slide {i}: lines missing')
             if len(s['say']) != n: bad.append(f'slide {i}: say has {len(s["say"])} entries, needs {n}')
@@ -210,8 +227,9 @@ def check(p):
 def config(p, source):
     brand = {'name': 'IGNOU Important Questions', 'mark': 'IQ', 'photo': 'photo.jpg' if os.path.exists('photo.jpg') else '',
              'ticker': ['IGNOU Important Questions ko SUBSCRIBE kijiye'] + [str(x)[:60] for x in p['ticker'][:2]] + ['Guides: ideasforstartups.co']}
-    sl = [dict(s) for s in p['slides']]
+    sl = norm(p)['slides']
     for s in sl:
+        s['heading'] = s.get('heading') or s.get('chapter') or ''
         if s['type'] in ('qa', 'cards'): s['source'] = source
         else: s.pop('source', None)
     if all(len(x) <= 16 for x in sl[-1].get('lines', [])): sl[-1]['photo'] = True
@@ -228,7 +246,7 @@ def write_script(prompt, pdfs, source):
             if r.returncode: bad = [r.stderr.strip()[-700:]]
         if not bad:
             q = gemini('You are a strict subject teacher. Check every factual statement in this video script against the attached material and your own knowledge. '
-                       'Correct or remove anything wrong, doubtful or not in the papers, especially counts, dates, years, names and articles of law. Keep the same JSON structure, the same number of "say" entries per slide, and "say" in Devanagari words only. '
+                       'Correct or remove anything wrong, doubtful or not in the papers, especially counts, dates, years, names and articles of law. Keep exactly the same JSON structure and fields, and every field that starts with "say" in Devanagari words only. '
                        'Return the whole corrected JSON object only.\n' + json.dumps(p, ensure_ascii=False), pdfs)
             if not check(q) and not frames(config(q, source), '--stills').returncode: return q
             bad = ['the fact check could not keep the format; write it again more simply'] if i < 3 else check(q)
