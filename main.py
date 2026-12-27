@@ -235,7 +235,7 @@ def config(p, source):
         if s['type'] in ('qa', 'cards'): s['source'] = source
         else: s.pop('source', None)
     if all(len(x) <= 16 for x in sl[-1].get('lines', [])): sl[-1]['photo'] = True
-    return {'file': 'video', 'speed': 1.2, 'voice': 'hm_omega', 'brand': brand, 'thumbnail': p['thumbnail'], 'slides': sl}
+    return {'file': 'video', 'speed': 1.3, 'voice': 'hm_omega', 'brand': brand, 'thumbnail': p['thumbnail'], 'slides': sl}
 def frames(cfg, *a):
     json.dump(cfg, open('video.json', 'w', encoding='utf-8'), ensure_ascii=False)
     return subprocess.run([sys.executable, 'make_video.py', 'video.json', WORK, *a], capture_output=True, text=True)
