@@ -2,7 +2,7 @@ name: IGNOU videos
 
 on:
   schedule:
-    - cron: "11 1,5,9,14,19 * * *"   # five checks a day; each makes at most one video and only when a slot is empty
+    - cron: "11 * * * *"   # every hour: a 30-second check, and at most one video when a slot in the next two days is empty
   workflow_dispatch:
     inputs:
       dry_run:
@@ -39,8 +39,9 @@ jobs:
           python-version: "3.12"
       - name: Is a video due?
         id: gate
+        timeout-minutes: 12
         run: |
-          pip install -q requests google-api-python-client google-auth
+          for i in 1 2 3; do pip install -q requests beautifulsoup4 google-api-python-client google-auth && break || sleep 15; done
           python main.py check
       - uses: actions/cache@v4
         if: steps.gate.outputs.due == 'true'
@@ -50,8 +51,9 @@ jobs:
       - name: Install tools
         if: steps.gate.outputs.due == 'true'
         run: |
-          for i in 1 2 3; do sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg && break || sleep 10; done
-          bash setup.sh work
+          for i in 1 2 3; do command -v ffmpeg >/dev/null && break; timeout 200 sudo apt-get install -y -qq --no-install-recommends ffmpeg && break || (timeout 120 sudo apt-get update -qq; sleep 5); done
+          for i in 1 2 3; do timeout 240 bash setup.sh work && break || sleep 15; done
+          [ -s work/kokoro-v1.0.onnx ] && ffmpeg -version | head -1
       - name: Make and schedule one video
         if: steps.gate.outputs.due == 'true'
         run: python main.py
@@ -63,7 +65,7 @@ jobs:
           path: work/out/
           retention-days: 5
       - name: Keep the schedule alive
-        if: github.event_name == 'schedule'
+        if: always() && github.event_name == 'schedule'
         run: |
           [ "$(date +%d)" = "$(cat last-month-day.txt 2>/dev/null)" ] && exit 0
           case "$(date +%d)" in 01|15) ;; *) exit 0 ;; esac
