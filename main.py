@@ -18,6 +18,8 @@ CODE = re.compile(r'\b(B[A-Z]{3,5})[ -]?(\d{3})\b')
 MONTHS = {m: i for i, m in enumerate('jan feb mar apr may jun jul aug sep oct nov dec'.split(), 1)}
 now = lambda: dt.datetime.now(IST)
 def log(*a): print(*a, flush=True)
+class Busy(RuntimeError): "Gemini or the IGNOU site is down or over its free limit: stop, change nothing, the next hourly run tries again."
+BAD = 'Auto video nahi bani'                       # note on a topic that failed; it goes to the end of the queue instead of blocking it
 def fmt(t): return t.strftime('%d %b %Y, %I:%M %p')
 
 # ---------- Google Sheet (through the Apps Script in the sheet) ----------
@@ -27,21 +29,21 @@ def sheet_key():
     if os.environ.get('GITHUB_ACTIONS'): print('::add-mask::' + k, flush=True)
     return k
 def sheet_read():
-    for i in range(3):
+    for i in range(6):
         try: d = requests.get(WEBAPP, params={'key': sheet_key()}, timeout=60).json(); break
-        except Exception as x: log('sheet read:', type(x).__name__); time.sleep(5)
+        except Exception as x: log('sheet read:', type(x).__name__); time.sleep(10 + 20 * i)
     else: raise SystemExit('Sheet nahi khuli. Apps Script ki deployment me "Who has access: Anyone" check karo.')
     if d.get('error'): raise SystemExit('Sheet: ' + d['error'])
     return d
 def sheet_write(cells=(), rows=()):
     if DRY: log('dry run, sheet not changed:', cells, rows); return
-    for i in range(3):
+    for i in range(6):
         try:
             r = requests.post(WEBAPP, params={'key': sheet_key()}, json={'cells': list(cells), 'log': list(rows)}, timeout=60)
             if r.ok and r.json().get('ok'): return
             log('sheet write:', r.text[:200])
         except Exception as x: log('sheet write:', type(x).__name__)
-        time.sleep(5)
+        time.sleep(5 + 10 * i)
     log('WARNING: sheet was not updated')
 def cell(r, i): return str(r[i]).strip() if len(r) > i else ''
 
@@ -51,37 +53,38 @@ def youtube():
     from googleapiclient.discovery import build
     yt = build('youtube', 'v3', cache_discovery=False, credentials=Credentials(None, refresh_token=os.environ['YT_REFRESH_TOKEN'],
         token_uri='https://oauth2.googleapis.com/token', client_id=os.environ['YT_CLIENT_ID'], client_secret=os.environ['YT_CLIENT_SECRET']))
-    me = yt.channels().list(part='id,snippet,contentDetails', mine=True).execute().get('items', [])
+    me = yt.channels().list(part='id,snippet,contentDetails', mine=True).execute(num_retries=5).get('items', [])
     if not me or me[0]['id'] != CHANNEL:
         raise SystemExit('STOP: this login is for "%s", not IGNOU Important Questions. Nothing was uploaded.' % (me[0]['snippet']['title'] if me else 'no channel'))
     return yt, me[0]['contentDetails']['relatedPlaylists']['uploads']
 def channel_videos(yt, playlist):
     ids, page = [], None
     while len(ids) < 1000:
-        r = yt.playlistItems().list(part='contentDetails', playlistId=playlist, maxResults=50, pageToken=page).execute()
+        r = yt.playlistItems().list(part='contentDetails', playlistId=playlist, maxResults=50, pageToken=page).execute(num_retries=5)
         ids += [x['contentDetails']['videoId'] for x in r['items']]; page = r.get('nextPageToken')
         if not page: break
     out = []
     for i in range(0, len(ids), 50):
-        for v in yt.videos().list(part='snippet,status', id=','.join(ids[i:i + 50])).execute()['items']:
-            t = v['status'].get('publishAt') or v['snippet']['publishedAt']
-            out.append({'id': v['id'], 'title': v['snippet']['title'], 'privacy': v['status']['privacyStatus'], 'planned': bool(v['status'].get('publishAt')),
+        for v in yt.videos().list(part='snippet,status,liveStreamingDetails', id=','.join(ids[i:i + 50])).execute(num_retries=5)['items']:
+            wait = v['snippet'].get('liveBroadcastContent') == 'upcoming' and v.get('liveStreamingDetails', {}).get('scheduledStartTime')   # a Premiere that has not started
+            t = v['status'].get('publishAt') or wait or v['snippet']['publishedAt']
+            out.append({'id': v['id'], 'title': v['snippet']['title'], 'privacy': 'scheduled' if wait else v['status']['privacyStatus'], 'planned': bool(v['status'].get('publishAt') or wait),
                         'time': dt.datetime.fromisoformat(t.replace('Z', '+00:00')).astimezone(IST)})
     return out
 def free_slot(videos, extra=(), t=None):
     t = t or now(); busy = [v['time'] for v in videos if v['planned'] or v['privacy'] == 'public'] + list(extra)
-    for d in range(3):
+    for d in range(4):                              # keeps about two days of videos ready, so one bad day leaves no gap
         for h in SLOTS:
             s = (t + dt.timedelta(days=d)).replace(hour=h, minute=0, second=0, microsecond=0)
-            if s - t < dt.timedelta(hours=1, minutes=30) or s - t > dt.timedelta(hours=26): continue
+            if s - t < dt.timedelta(hours=1, minutes=30) or s - t > dt.timedelta(hours=50): continue
             if all(abs((s - b).total_seconds()) > 7200 for b in busy): return s
 def upload(yt, path, thumb, m, slot):
     from googleapiclient.http import MediaFileUpload
     body = {'snippet': {'title': m['title'], 'description': m['description'], 'tags': m['tags'], 'categoryId': '27', 'defaultLanguage': 'hi', 'defaultAudioLanguage': 'hi'},
             'status': {'privacyStatus': 'private', 'publishAt': slot.astimezone(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'selfDeclaredMadeForKids': False}}
     req = yt.videos().insert(part='snippet,status', body=body, media_body=MediaFileUpload(path, chunksize=8 << 20, resumable=True)); r = None
-    while r is None: _, r = req.next_chunk(num_retries=5)
-    try: yt.thumbnails().set(videoId=r['id'], media_body=MediaFileUpload(thumb)).execute()
+    while r is None: _, r = req.next_chunk(num_retries=10)
+    try: yt.thumbnails().set(videoId=r['id'], media_body=MediaFileUpload(thumb)).execute(num_retries=5)
     except Exception as x: log('thumbnail not set (the channel may need phone verification):', str(x)[:150])
     return r['id']
 
@@ -98,28 +101,28 @@ def models():
         want = os.environ.get('GEMINI_MODEL', '')
         _models = ([want] if want else []) + flash[:6] + lite[:2]; log('Gemini models:', _models)
     return _models
-def gemini(prompt, pdfs=(), search=False, want_json=True):
+def gemini(prompt, pdfs=(), want_json=True):
     parts = [{'inline_data': {'mime_type': 'application/pdf', 'data': base64.b64encode(p).decode()}} for p in pdfs] + [{'text': prompt}]
     body = {'contents': [{'role': 'user', 'parts': parts}], 'generationConfig': {'temperature': 0.5}}
-    if search: body['tools'] = [{'google_search': {}}]
-    elif want_json: body['generationConfig']['responseMimeType'] = 'application/json'
+    if want_json: body['generationConfig']['responseMimeType'] = 'application/json'
     why = ''
     for turn in range(5):
         for m in list(models()):
             try: r = requests.post(f'{GEM}models/{m}:generateContent', json=body, headers={'x-goog-api-key': os.environ['GEMINI_API_KEY']}, timeout=300)
-            except requests.RequestException as x: why = type(x).__name__; continue
+            except requests.RequestException as x: why = type(x).__name__; log('Gemini', m, why); continue
             if r.ok:
                 c = (r.json().get('candidates') or [{}])[0]
                 t = ''.join(p.get('text', '') for p in c.get('content', {}).get('parts', []) if not p.get('thought'))
                 if t.strip():
-                    if search: return t, [w.get('web', {}).get('title', '') + ' ' + w.get('web', {}).get('uri', '') for w in c.get('groundingMetadata', {}).get('groundingChunks', [])]
                     if not want_json: return t
                     try: return json.loads(re.sub(r'^```(?:json)?|```$', '', t.strip()).strip())
-                    except ValueError: why = m + ': bad JSON'; continue
-            why = f'{m}: {r.status_code} {r.text[:120]}'; log('Gemini', why.split('{')[0])
-            if r.status_code == 404: models().remove(m)
-        time.sleep(40 + 40 * turn)
-    raise RuntimeError('Gemini did not answer: ' + why)
+                    except ValueError: why = m + ': bad JSON'; log('Gemini', why); continue
+            quota = ', '.join(sorted(set(re.findall(r'"quotaId": *"([^"]+)"', r.text))))
+            why = f'{m}: {r.status_code} {quota}'; log('Gemini', why)
+            if r.status_code == 404 or 'PerDay' in quota: models().remove(m)     # gone, or used up for today: go on with the others
+        if not models(): break
+        if turn < 4: time.sleep(40 + 40 * turn)
+    raise Busy('Gemini did not answer: ' + why)
 
 # ---------- question papers ----------
 def papers(code):
@@ -130,16 +133,21 @@ def papers(code):
     sets.append(('December 2024', f'{base}downloads/{n}.pdf'))
     for s in ('June 2024', 'December 2023', 'June 2023', 'December 2022', 'June 2022'):
         sets.append((s, f'https://webservices.ignou.ac.in/Pre-Question/Question%20Paper%20{s.replace(" ", "%20")}/CBCS/BAG-BCOMG-BSCG/{n}.pdf'))
-    got = []
-    for name, url in sets:
-        if len(got) == 5: break
-        for i in range(2):
+    def get(url):
+        for i in range(3):
             try:
                 r = requests.get(url, headers=UA, timeout=60)
-                if r.ok and r.content[:5] == b'%PDF-' and len(r.content) < 6_000_000: got.append((name, r.content))
-                elif r.status_code not in (404, 410): log(name, r.status_code)
-                break
-            except requests.RequestException as x: log(name, type(x).__name__); time.sleep(4)
+                if r.ok or r.status_code in (404, 410): return r.content if r.content[:5] == b'%PDF-' and len(r.content) < 6_000_000 else b''
+            except requests.RequestException: pass
+            time.sleep(4 + 6 * i)
+    got, trouble = [], 0
+    for name, url in sets:
+        if len(got) == 5: break
+        c = get(url)
+        if c: got.append((name, c))
+        elif c is None: trouble += 1; log(name, 'did not open')
+        if trouble == 3 and not get(f'{base}qpjune2026/BEVAE-181.pdf'): raise Busy('ignou.ac.in is not opening')
+    if not got and not get(f'{base}qpjune2026/BEVAE-181.pdf'): raise Busy('ignou.ac.in is not opening')      # a known paper: is it the site or the course?
     log(code, 'papers:', [g[0] for g in got]); return got
 
 # ---------- choosing ----------
@@ -157,11 +165,12 @@ def urdu(c): return c['code'].startswith('BUD') or c['code'] == 'BHDAE 182'
 def on_channel(code, videos):
     k = code.replace(' ', ''); return next((v for v in videos if k in re.sub(r'[\s-]', '', v['title'].upper())), None)
 def order(cs, slot):
+    late = [c for c in cs if not c['status'] and c['note'].startswith(BAD) and not urdu(c)]
     todo = [c for c in cs if not c['status'] and not c['note'] and not urdu(c)]
     dated = [c for c in todo if c['exam'] and dt.datetime.combine(c['exam'], dt.time(9), IST) > slot]
     big = [c for c in dated if c['code'] == 'BEVAE 181']; near = sorted((c for c in dated if c not in big), key=lambda c: c['exam'])
     urgent = [c for c in near if (c['exam'] - slot.date()).days <= 1]
-    return urgent + big + [c for c in near if c not in urgent] + [c for c in todo if not c['exam'] or c['exam'] < slot.date()]
+    return urgent + big + [c for c in near if c not in urgent] + [c for c in todo if not c['exam'] or c['exam'] < slot.date()] + late
 
 # ---------- script ----------
 RULES = """Write a YouTube video for the Hindi channel "IGNOU Important Questions". Answer with ONE JSON object only.
@@ -238,7 +247,10 @@ def config(p, source):
     return {'file': 'video', 'speed': 1.3, 'voice': 'hm_omega', 'brand': brand, 'thumbnail': p['thumbnail'], 'slides': sl}
 def frames(cfg, *a):
     json.dump(cfg, open('video.json', 'w', encoding='utf-8'), ensure_ascii=False)
-    return subprocess.run([sys.executable, 'make_video.py', 'video.json', WORK, *a], capture_output=True, text=True)
+    for i in range(1 if a else 2):                   # the full render gets a second chance
+        r = subprocess.run([sys.executable, 'make_video.py', 'video.json', WORK, *a], capture_output=True, text=True)
+        if not r.returncode: break
+    return r
 def write_script(prompt, pdfs, source):
     fix, p = '', None
     if SHORT: prompt += '\nTHIS IS A SHORT SAMPLE. Ignore the slide count, the order and the word count above: exactly 4 slides (cover, cards, one qa with 3 points, closing dark statement) and 110 to 160 spoken words in total.'
@@ -267,15 +279,46 @@ def tags(p):
     return out
 
 # ---------- topics from the web ----------
+def notices(days):
+    """Official notices from the IGNOU website, newest first."""
+    from bs4 import BeautifulSoup
+    out = {}
+    for nav in (6, 3):
+        for i in range(3):
+            try: r = requests.get(f'https://www.ignou.ac.in/announcements/0?nav={nav}', headers=UA, timeout=90); r.raise_for_status(); break
+            except requests.RequestException as x: log('IGNOU notices:', type(x).__name__); time.sleep(8)
+        else: continue
+        for tr in BeautifulSoup(r.text, 'html.parser').find_all('tr'):
+            td = tr.find_all('td', recursive=False)
+            m = len(td) == 4 and re.fullmatch(r'(\d\d)-(\d\d)-(\d{4})', td[3].get_text(strip=True))
+            if not m: continue
+            day = dt.date(int(m[3]), int(m[2]), int(m[1])); text = ' '.join(td[2].get_text(' ').split())
+            if (now().date() - day).days <= days: out.setdefault(text[:150], {'day': day, 'by': td[1].get_text(strip=True), 'text': text[:6000],
+                'pdfs': [a['href'] for a in td[2].find_all('a', href=True) if a['href'].startswith('/viewFile/') and a['href'].lower().endswith('.pdf')]})
+    return sorted(out.values(), key=lambda n: n['day'], reverse=True)
+def facts_of(ns):
+    files = []
+    for n in ns:
+        for u in n['pdfs'][:2]:
+            try: r = requests.get('https://www.ignou.ac.in' + u, headers=UA, timeout=60)
+            except requests.RequestException: continue
+            if r.ok and r.content[:5] == b'%PDF-' and len(r.content) < 3_000_000 and len(files) < 4: files.append(r.content)
+    return '\n\n'.join(f'Official IGNOU notice dated {n["day"]:%d %B %Y}, by {n["by"]}: {n["text"]}' for n in ns), files
+def listed(ns): return '\n'.join(f'{i}. {n["day"]:%d %b %Y} | {n["by"]} | {n["text"][:220]}' for i, n in enumerate(ns))
 def researched(topic):
-    """Facts for a typed topic, only when Google Search through Gemini gives sources."""
-    t, src = gemini(f'Today is {now():%d %B %Y}. Research this for IGNOU students: "{topic}". List only facts found in the search results, each with its date and source site. Prefer official IGNOU pages. If there is nothing reliable, answer NOTHING.', search=True)
-    return None if len(src) < 2 or t.strip().upper().startswith('NOTHING') else t
+    """Facts for a typed topic: official notices that match it, or general study advice without any dates or rules."""
+    ns = notices(200)[:250]
+    a = gemini(f'Today is {now():%d %B %Y}. A YouTube video for IGNOU students is wanted on: "{topic}". Below are official IGNOU notices. Answer JSON {{"notices": [numbers of at most 4 notices that are directly about this topic, newest first], "advice": true only if the topic is general study or exam-writing advice that needs no dates, fees, links or IGNOU rules}}.\n{listed(ns)}')
+    pick = [ns[i] for i in a.get('notices', []) if isinstance(i, int) and 0 <= i < len(ns)][:4]
+    if pick: return facts_of(pick)
+    if a.get('advice') is True: return 'General study advice only. State no date, fee, percentage, marks rule, link or IGNOU rule, and promise no result.', []
 def notice(done):
-    t, src = gemini(f'Today is {now():%d %B %Y}. Find ONE important new IGNOU notice published in the last 3 days on ignou.ac.in (date sheet change, last date extension, hall ticket, result, assignment, re-registration). '
-                    f'Not these: {done[-25:]}. First line: a short topic name. Then the facts with dates, exactly as in the notice. If there is none, or no official IGNOU page confirms it, answer NOTHING.', search=True)
-    if t.strip().upper().startswith('NOTHING') or not any('ignou.ac.in' in s for s in src): return None
-    return t.strip().split('\n')[0].strip('*# ')[:90], t
+    ns = [n for n in notices(3) if re.search(r'SED|SRD|PIU', n['by']) and not re.search(r'ph\.?d|interview|placement|recruit', n['text'][:200], re.I)][:15]
+    if not ns: return None
+    a = gemini(f'Below are new official IGNOU notices. Choose the ONE that matters to most BA, BCom, BSc or MA students (date sheet, last date extended, hall ticket, result, assignment, admission, re-registration). These videos exist already, do not repeat their subject: {done[-40:]}. Answer JSON {{"pick": number or null, "topic": short English topic name}}. Use null if none matters to most students.\n{listed(ns)}')
+    i = a.get('pick')
+    if not isinstance(i, int) or not 0 <= i < len(ns): return None
+    return str(a.get('topic') or 'IGNOU update')[:90], *facts_of([ns[i]])
 def topic_prompt(topic, facts):
     return f"""{RULES}
 TOPIC: {topic}
@@ -330,11 +373,12 @@ def main(only_check=False):
         m = CODE.search(t.upper()); add_code(f'{m[1]} {m[2]}', row) if m else jobs.append(('topic', t, row))
     if FORCE: add_topic(FORCE)
     else:
-        rows = {}                                    # course codes listed in Topics wait for their exam date; own topics and rows with a "needed by" go first
+        again, rows = [], {}                                    # course codes listed in Topics wait for their exam date; own topics and rows with a "needed by" go first
         for i, r in enumerate(topics, 1):
             if i < 2 or not cell(r, 0) or cell(r, 2): continue
             m = CODE.search(cell(r, 0).upper())
             if m and not cell(r, 1): rows.setdefault(f'{m[1]} {m[2]}', i)
+            elif cell(r, 4).startswith(BAD): again.append((cell(r, 0), i))
             else: add_topic(cell(r, 0), i)
         if not any(cell(r, 0) == now().strftime('%d %b %Y') and cell(r, 4).endswith('news') for r in lg): jobs.append(('news', None, None))
         rest = order(cs, slot); known = {c['code'] for c in rest}
@@ -344,12 +388,14 @@ def main(only_check=False):
         for k, i in rows.items():
             if k not in known and not urdu({'code': k}): add_code(k, i)
         for c in sorted(extra, key=lambda c: c['code'] not in rows): jobs.append(('course', c, rows.get(c['code'])))
+        for t, i in again: add_topic(t, i)
     # 3. make the first one that works
-    fails = 0
+    fails = skipped = 0
     for kind, x, row in jobs:
         try:
             if kind == 'course':
-                name = x['code']; v = None if FORCE or (row and cell(topics[row - 1], 1)) else on_channel(name, videos)
+                name = x['code']; v = None if FORCE else on_channel(name, videos)
+                if v and row and cell(topics[row - 1], 1) and v['time'] < now() - dt.timedelta(days=30): v = None     # asked for again, and the old video is old
                 if v:
                     st, link = 'Posted' if v['privacy'] == 'public' else 'Scheduled', 'https://www.youtube.com/watch?v=' + v['id']
                     if x['row']: sheet_write([['Sheet1', x['row'], 5, st], ['Sheet1', x['row'], 6, link], ['Sheet1', x['row'], 8, 'Channel par pehle se hai']])
@@ -357,28 +403,36 @@ def main(only_check=False):
                     continue
                 got = papers(name)
                 if len(got) < 3:
-                    log(name, 'skipped: fewer than 3 papers'); fails += 1
-                    if x['row'] and got: sheet_write([['Sheet1', x['row'], 8, f'Sirf {len(got)} papers mile, video nahi bani']])
-                    if row: sheet_write([['Topics', row, 5, 'Is code ke 3 purane papers nahi mile']]); sheet_write([['Topics', row, 3, 'Skip']])
-                    if fails > 6: raise SystemExit('Too many courses without papers. Is ignou.ac.in reachable?')
+                    log(name, 'skipped: fewer than 3 papers'); skipped += 1
+                    if x['row']: sheet_write([['Sheet1', x['row'], 8, f'Sirf {len(got)} papers mile, video nahi bani']])
+                    if row: sheet_write([['Topics', row, 5, 'Is code ke 3 purane papers nahi mile'], ['Topics', row, 3, 'Skip']])
+                    if skipped >= 12: break
                     continue
                 p = write_script(course_prompt(x, got), [g[1] for g in got], 'Source: IGNOU question papers: ' + ', '.join(g[0] for g in got))
             else:
                 if kind == 'news':
-                    n = notice([cell(r, 1) for r in lg])
+                    n = notice([cell(r, 2) for r in lg])
                     if not n: log('No new official notice'); continue
-                    name, facts = n
+                    name, facts, files = n
                 else:
-                    name, facts = x, researched(x)
-                    if not facts: sheet_write([['Topics', row, 3, 'Skip'], ['Topics', row, 5, 'Bharosemand source nahi mila']]) if row else None; continue
-                p = write_script(topic_prompt(name, facts), [], f'Jaankari {now():%d %b %Y} ko check ki gayi.')
+                    name, n = x, researched(x)
+                    if not n: sheet_write([['Topics', row, 3, 'Skip'], ['Topics', row, 5, 'IGNOU ki official jaankari nahi mili']]) if row else None; continue
+                    facts, files = n
+                p = write_script(topic_prompt(name, facts), files, f'Jaankari {now():%d %b %Y} ko check ki gayi.')
             source = json.load(open('video.json'))
             r = frames(source); log(r.stdout[-1500:])
             if r.returncode: raise RuntimeError('render: ' + r.stderr[-500:])
-        except (RuntimeError, requests.RequestException) as e:
-            log(kind, x if isinstance(x, str) else (x or {}).get('code'), 'failed:', e); fails += 1
-            if kind == 'news': fails -= 1
-            if fails >= 3: raise SystemExit('Three topics failed, stopping. The next run tries again.')
+        except Busy as e:
+            if kind == 'news' and models(): log('News check left out:', e); continue
+            log('Stopped for now, the next hourly run tries again:', e)
+            sys.exit(1 if FORCE or slot - now() < dt.timedelta(hours=8) else 0)      # red, with an e-mail from GitHub, only when a slot is about to stay empty
+        except Exception as e:
+            label = x if isinstance(x, str) else (x or {}).get('code'); log(kind, label, 'failed:', type(e).__name__, str(e)[:600])
+            if kind == 'news': continue
+            fails += 1; note = f'{BAD} ({now():%d %b}), baad me dobara try hogi'
+            if row: sheet_write([['Topics', row, 5, note]])
+            if kind == 'course' and x['row']: sheet_write([['Sheet1', x['row'], 8, note]])
+            if fails >= 3: raise SystemExit('Three topics failed in this run. They moved to the end of the queue; the next run goes on with others.')
             continue
         out = os.path.join(WORK, 'out'); m = {'title': re.sub(r'[<>]', '', p['title'])[:98], 'description': description(p, open(f'{out}/chapters.txt', encoding='utf-8').read()), 'tags': tags(p)}
         json.dump(m, open(f'{out}/youtube.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
