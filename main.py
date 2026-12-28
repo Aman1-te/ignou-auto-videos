@@ -310,10 +310,10 @@ def main(only_check=False):
     if cells: sheet_write(cells)
     planned = []                                     # posts another tool has scheduled, as written in Log
     for r in lg:
-        try:
-            t = dt.datetime.strptime(cell(r, 3), '%d %b %Y, %I:%M %p').replace(tzinfo=IST)
-            if cell(r, 5) == 'Scheduled': planned.append(t)
-        except ValueError: pass
+        for f in ('%d %b %Y, %I:%M %p', '%d %b %Y, %H:%M'):
+            try:
+                if cell(r, 5) == 'Scheduled': planned.append(dt.datetime.strptime(cell(r, 3), f).replace(tzinfo=IST)); break
+            except ValueError: pass
     slot = free_slot(videos, planned)
     if only_check:
         due = bool(slot or DRY or FORCE); log('Video due:', due)
@@ -330,18 +330,31 @@ def main(only_check=False):
         m = CODE.search(t.upper()); add_code(f'{m[1]} {m[2]}', row) if m else jobs.append(('topic', t, row))
     if FORCE: add_topic(FORCE)
     else:
+        rows = {}                                    # course codes listed in Topics wait for their exam date; own topics and rows with a "needed by" go first
         for i, r in enumerate(topics, 1):
-            if i > 1 and cell(r, 0) and not cell(r, 2): add_topic(cell(r, 0), i)
+            if i < 2 or not cell(r, 0) or cell(r, 2): continue
+            m = CODE.search(cell(r, 0).upper())
+            if m and not cell(r, 1): rows.setdefault(f'{m[1]} {m[2]}', i)
+            else: add_topic(cell(r, 0), i)
         if not any(cell(r, 0) == now().strftime('%d %b %Y') and cell(r, 4).endswith('news') for r in lg): jobs.append(('news', None, None))
-        for c in order(cs, slot): jobs.append(('course', c, None))
+        rest = order(cs, slot); known = {c['code'] for c in rest}
+        extra = [c for c in rest if not (c['exam'] and c['exam'] >= slot.date())]
+        for c in rest:
+            if c not in extra: jobs.append(('course', c, rows.get(c['code'])))
+        for k, i in rows.items():
+            if k not in known and not urdu({'code': k}): add_code(k, i)
+        for c in sorted(extra, key=lambda c: c['code'] not in rows): jobs.append(('course', c, rows.get(c['code'])))
     # 3. make the first one that works
     fails = 0
     for kind, x, row in jobs:
         try:
             if kind == 'course':
-                name = x['code']; v = None if (row or FORCE) else on_channel(name, videos)
+                name = x['code']; v = None if FORCE or (row and cell(topics[row - 1], 1)) else on_channel(name, videos)
                 if v:
-                    sheet_write([['Sheet1', x['row'], 5, 'Posted' if v['privacy'] == 'public' else 'Scheduled'], ['Sheet1', x['row'], 6, 'https://www.youtube.com/watch?v=' + v['id']], ['Sheet1', x['row'], 8, 'Channel par pehle se hai']]); continue
+                    st, link = 'Posted' if v['privacy'] == 'public' else 'Scheduled', 'https://www.youtube.com/watch?v=' + v['id']
+                    if x['row']: sheet_write([['Sheet1', x['row'], 5, st], ['Sheet1', x['row'], 6, link], ['Sheet1', x['row'], 8, 'Channel par pehle se hai']])
+                    if row: sheet_write([['Topics', row, 3, st], ['Topics', row, 4, link], ['Topics', row, 5, 'Channel par pehle se hai']])
+                    continue
                 got = papers(name)
                 if len(got) < 3:
                     log(name, 'skipped: fewer than 3 papers'); fails += 1
