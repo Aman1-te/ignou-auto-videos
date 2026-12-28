@@ -340,15 +340,18 @@ def main(only_check=False):
     if not DRY or os.environ.get('YT_REFRESH_TOKEN'):
         yt, pl = youtube(); videos = channel_videos(yt, pl)
     cs, topics, lg = courses(s['Sheet1']), s['Topics'], s['Log']
+    names = {c['name'].lower(): c['code'] for c in cs if c['name']}
+    def code_of(t):                                  # a code, with or without the space, or a course name from Sheet1
+        m = CODE.search(t.upper()); return f'{m[1]} {m[2]}' if m else names.get(t.lower())
     # 1. videos that have gone live since the last run
     cells = []
     for i, r in enumerate(lg, 1):
         v = next((v for v in videos if cell(r, 5) == 'Scheduled' and (v['id'] in cell(r, 6) or v['title'] == cell(r, 2))), None)
         if v and v['privacy'] == 'public':
             link = 'https://www.youtube.com/watch?v=' + v['id']; cells += [['Log', i, 6, 'Posted'], ['Log', i, 7, link]]
-            c = next((c for c in cs if c['code'] == cell(r, 1)), None)
+            c = next((c for c in cs if c['code'] == code_of(cell(r, 1))), None)
             if c: cells += [['Sheet1', c['row'], 5, 'Posted'], ['Sheet1', c['row'], 6, link]]
-            j = next((j for j, t in enumerate(topics, 1) if j > 1 and cell(t, 0) == cell(r, 1)), None)
+            j = next((j for j, t in enumerate(topics, 1) if j > 1 and cell(t, 0) and (cell(t, 0) == cell(r, 1) or code_of(cell(t, 0)) and code_of(cell(t, 0)) == code_of(cell(r, 1)))), None)
             if j: cells += [['Topics', j, 3, 'Posted'], ['Topics', j, 4, link]]
     if cells: sheet_write(cells)
     planned = []                                     # posts another tool has scheduled, as written in Log
@@ -370,14 +373,15 @@ def main(only_check=False):
         c = next((c for c in cs if c['code'] == code), None) or {'code': code, 'name': '', 'exam': None, 'row': None}
         jobs.append(('course', c, row))
     def add_topic(t, row=None):
-        m = CODE.search(t.upper()); add_code(f'{m[1]} {m[2]}', row) if m else jobs.append(('topic', t, row))
+        k = code_of(t); add_code(k, row) if k else jobs.append(('topic', t, row))
     if FORCE: add_topic(FORCE)
     else:
         again, rows = [], {}                                    # course codes listed in Topics wait for their exam date; own topics and rows with a "needed by" go first
         for i, r in enumerate(topics, 1):
             if i < 2 or not cell(r, 0) or cell(r, 2): continue
-            m = CODE.search(cell(r, 0).upper())
-            if m and not cell(r, 1): rows.setdefault(f'{m[1]} {m[2]}', i)
+            if cell(r, 0).lower() in ('course code', 'name of the course', 'discipline', 'credits'): continue      # headings copied along
+            k = code_of(cell(r, 0))
+            if k and not cell(r, 1): rows.setdefault(k, i)
             elif cell(r, 4).startswith(BAD): again.append((cell(r, 0), i))
             else: add_topic(cell(r, 0), i)
         if not any(cell(r, 0) == now().strftime('%d %b %Y') and cell(r, 4).endswith('news') for r in lg): jobs.append(('news', None, None))
@@ -442,7 +446,7 @@ def main(only_check=False):
         cells = []
         if kind == 'course' and x['row']: cells += [['Sheet1', x['row'], 5, 'Scheduled'], ['Sheet1', x['row'], 6, link], ['Sheet1', x['row'], 8, fmt(slot)]]
         if row: cells += [['Topics', row, 3, 'Scheduled'], ['Topics', row, 4, link], ['Topics', row, 5, fmt(slot)]]
-        logname = cell(topics[row - 1], 0) if row else name
+        logname = name
         sheet_write(cells, [[now().strftime('%d %b %Y'), logname, m['title'], fmt(slot), 'GitHub news' if kind == 'news' else 'GitHub', 'Scheduled', link]])
         log('SCHEDULED', link, fmt(slot)); return
     log('No topic left to make.')
