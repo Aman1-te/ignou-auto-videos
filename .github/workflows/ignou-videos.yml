@@ -2,7 +2,7 @@ name: IGNOU videos
 
 on:
   schedule:
-    - cron: "11 * * * *"   # every hour: a 30-second check, and at most one video when a slot in the next two days is empty
+    - cron: "11,41 * * * *"   # GitHub skips many of these, so there are plenty: a 30-second check, and videos only when a slot in the next two days is empty
   workflow_dispatch:
     inputs:
       dry_run:
@@ -22,7 +22,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 120
     env:
       YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
       YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -56,7 +56,10 @@ jobs:
           [ -s work/kokoro-v1.0.onnx ] && ffmpeg -version | head -1
       - name: Make and schedule one video
         if: steps.gate.outputs.due == 'true'
-        run: python main.py
+        run: |
+          python main.py
+          [ "$DRY_RUN" = "1" ] || [ -n "$TOPIC" ] && exit 0
+          for i in 2 3 4; do python main.py; done      # fills the other empty slots in the same run
       - name: Keep test video
         if: github.event.inputs.dry_run == '1'
         uses: actions/upload-artifact@v4
