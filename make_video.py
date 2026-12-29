@@ -114,7 +114,87 @@ async def draw():
         await pg.screenshot(path=f'{OUT}/thumbnail.png'); await b.close()
     if bad: raise SystemExit('Text does not fit, shorten it:\n' + '\n'.join(dict.fromkeys(bad)))
 
+# ---------- lively voice: Gemini TTS (free). If it is not available, the built-in voice below speaks the whole video ----------
+DIRECT = """Read the Hindi transcript aloud as a warm, lively young Indian teacher who is explaining it to one student on YouTube. Never flat, never robotic, no shouting.
+Change the pace and the energy with the meaning: start bright and quick; ask every question a little slowly, with curiosity; go fairly fast through easy explanation; slow down and put stress on key terms, names, numbers and definitions; sound excited when something came again and again in the papers; sound caring in the exam tip; end with a friendly smile. The overall pace is brisk.
+Say English words the Indian way. Make a clear pause at every blank line. Read only the text below the line TRANSCRIPT, nothing else.
+
+TRANSCRIPT
+"""
+GEM = 'https://generativelanguage.googleapis.com/v1beta/'
+def cuts(w, sr, texts):
+    """Splits one recording into the given paragraphs: real pauses, chosen so that each part is as long as its text suggests."""
+    h = sr // 100; e = np.sqrt(np.convolve((w[:len(w) // h * h].reshape(-1, h) ** 2).mean(1), np.ones(3) / 3, 'same')); q = e < max(.004, e.max() * .02)
+    on = np.where(~q)[0]; s0, s1 = on[0], on[-1] + 1; runs, i = [], s0
+    while i < s1:
+        if q[i]:
+            j = i
+            while j < s1 and q[j]: j += 1
+            if j - i >= 10: runs.append((i, j))
+            i = j
+        else: i += 1
+    n = len(texts); L = np.array([len(t) + 4 for t in texts], float); E = L / L.sum() * (s1 - s0)
+    if len(runs) < n - 1: raise RuntimeError('too few pauses')
+    P = [(s0, s0)] + runs + [(s1, s1)]; m = len(P); best = np.full((n + 1, m), 1e9); back = np.zeros((n + 1, m), int); best[0, 0] = 0
+    for k in range(1, n + 1):
+        for j in range(k, m):
+            if (k == n) != (j == m - 1): continue
+            d = P[j][0] - np.array([P[i][1] for i in range(j)]); c = best[k - 1, :j] + ((d - E[k - 1]) / (.3 * E[k - 1] + 40)) ** 2 - .04 * min(P[j][1] - P[j][0], 90)
+            back[k, j] = int(np.argmin(c)); best[k, j] = c.min()
+    out, j = [], m - 1
+    for k in range(n, 0, -1): i = back[k, j]; out.append((P[i][1], P[j][0], P[j][1])); j = i
+    parts = []
+    for a, b, c in reversed(out):
+        x = w[max(0, a - 4) * h:min(max(b + 10, min(c, b + 28)) * h, len(w))].copy(); f = min(len(x) // 2, sr // 100); x[:f] *= np.linspace(0, 1, f); x[-f:] *= np.linspace(1, 0, f); parts.append(x)
+    return parts
+def lively():
+    import base64, difflib, io, requests, time
+    key = os.environ.get('GEMINI_API_KEY')
+    if not key or V.get('lively') is False: return False
+    H = {'x-goog-api-key': key}; items = [(a, i, t) for a, s in enumerate(V['slides']) for i, t in enumerate(s['say'])]
+    try: names = [x['name'].split('/')[-1] for x in requests.get(GEM + 'models', params={'pageSize': 200}, headers=H, timeout=60).json().get('models', [])]
+    except Exception as x: print('lively voice not used:', type(x).__name__, flush=True); return False
+    tts = sorted([n for n in names if 'tts' in n], key=lambda n: ('pro' in n, 'lite' in n, '2.5' not in n, n)); ears = sorted([n for n in names if re.fullmatch(r'gemini-[3-9][\d.]*-flash(-lite)?', n)], reverse=True)[:5]
+    total = sum(len(t) for *_, t in items); size = total / max(1, round(total / 1500)) + 120; chunks = [[]]
+    for x in items:
+        if chunks[-1] and x[1] == 0 and sum(len(t) for *_, t in chunks[-1]) + sum(len(t) for t in V['slides'][x[0]]['say']) > size: chunks.append([])
+        chunks[-1].append(x)
+    plain = lambda t: re.sub(r'[^\u0900-\u097F]', '', t).replace('\u093c', '').replace('ँ', 'ं')
+    def record(texts):
+        for turn in range(2):
+            for m in tts[:5]:
+                try:
+                    r = requests.post(f'{GEM}models/{m}:generateContent', headers=H, timeout=300, json={'contents': [{'parts': [{'text': DIRECT + '\n\n'.join(texts)}]}],
+                        'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': os.environ.get('GEMINI_VOICE', 'Puck')}}}}})
+                    if not r.ok: print('voice', m, r.status_code, ', '.join(sorted(set(re.findall(r'"quotaId": *"([^"]+)"', r.text)))), flush=True); continue
+                    d = base64.b64decode(next(p['inlineData']['data'] for p in r.json()['candidates'][0]['content']['parts'] if 'inlineData' in p))
+                    w, sr = sf.read(io.BytesIO(d), dtype='float32') if d[:4] == b'RIFF' else (np.frombuffer(d[:len(d) // 2 * 2], '<i2').astype(np.float32) / 32768, 24000)
+                    pace = sum(len(t.split()) for t in texts) / (len(w) / sr); print(f'voice {m}: {len(w) / sr:.0f}s, {pace:.2f} words a second', flush=True)
+                    if sr != 24000 or not 1.5 < pace < 4.2: continue
+                    # A second model writes down what it hears: catches skipped lines and stage directions read aloud.
+                    sf.write(f'{TMP}/ear.wav', w, sr); subprocess.run(['ffmpeg', '-y', '-v', 'error', '-i', f'{TMP}/ear.wav', '-b:a', '48k', f'{TMP}/ear.mp3'], check=True); ok = None
+                    for n in ears:
+                        q = requests.post(f'{GEM}models/{n}:generateContent', headers=H, timeout=180, json={'contents': [{'parts': [{'inline_data': {'mime_type': 'audio/mp3', 'data': base64.b64encode(open(f'{TMP}/ear.mp3', 'rb').read()).decode()}}, {'text': 'Write down exactly what is said, word for word, in Devanagari script only, also the English words. No other text.'}]}], 'generationConfig': {'temperature': 0}})
+                        if not q.ok: continue
+                        heard = ''.join(p.get('text', '') for p in q.json()['candidates'][0].get('content', {}).get('parts', []) if not p.get('thought'))
+                        ok = difflib.SequenceMatcher(None, plain(' '.join(texts)), plain(heard), autojunk=False).ratio(); print(f'voice check: {ok:.2f} of the text heard', flush=True); break
+                    if ok is None or ok > .72: return cuts(w, sr, texts), sr
+                except Exception as x: print('voice', m, type(x).__name__, str(x)[:120], flush=True)
+            time.sleep(35)
+        raise RuntimeError('no recording')
+    done = []
+    try:
+        for c in chunks:
+            texts = [t for *_, t in c]; f = f"{TMP}/{hashlib.sha1((DIRECT + '|'.join(texts)).encode()).hexdigest()}.npz"
+            if os.path.exists(f): z = np.load(f); p = [z[f'arr_{i}'] for i in range(len(texts))]
+            else: p, _ = record(texts); np.savez(f, *p)
+            done += list(zip(c, p))
+    except Exception as x: print('lively voice not used:', x, flush=True); return False
+    for (a, i, _), w in done: sf.write(f'{TMP}/s{a}_{i}.wav', w, 24000)
+    return True
+
 def speak():
+    if lively(): return
     K = None
     for a, s in enumerate(V['slides']):
         for i, t in enumerate(s['say']):
