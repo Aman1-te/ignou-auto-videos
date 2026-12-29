@@ -85,8 +85,8 @@ def upload(yt, path, thumb, m, slot):
     req = yt.videos().insert(part='snippet,status', body=body, media_body=MediaFileUpload(path, chunksize=8 << 20, resumable=True)); r = None
     while r is None: _, r = req.next_chunk(num_retries=10)
     try: yt.thumbnails().set(videoId=r['id'], media_body=MediaFileUpload(thumb)).execute(num_retries=5)
-    except Exception as x: log('thumbnail not set (the channel may need phone verification):', str(x)[:150])
-    return r['id']
+    except Exception as x: log('thumbnail not set (the channel may need phone verification):', str(x)[:150]); return r['id'], False
+    return r['id'], True
 
 # ---------- Gemini ----------
 _models = None
@@ -159,7 +159,7 @@ def courses(rows):
     for i, r in enumerate(rows, 1):
         for c in (0, 1):
             m = re.fullmatch(r'(B[A-Z]{3,5}) ?(\d{3})', cell(r, c))
-            if m: out.append({'row': i, 'col': c, 'raw': cell(r, c), 'code': f'{m[1]} {m[2]}', 'name': cell(r, c + 1), 'status': cell(r, 4), 'exam': exam_day(cell(r, 6)), 'note': cell(r, 7)}); break
+            if m: out.append({'row': i, 'col': c, 'raw': cell(r, c), 'code': f'{m[1]} {m[2]}', 'name': cell(r, c + 1), 'status': cell(r, 4), 'exam': exam_day(cell(r, 6)), 'note': cell(r, 7), 'link': cell(r, 5)}); break
     return out
 def urdu(c): return c['code'].startswith('BUD') or c['code'] == 'BHDAE 182'
 def on_channel(code, videos):
@@ -185,10 +185,10 @@ The last slide is a dark statement asking viewers to comment and subscribe.
 TEXT ON SLIDES, title, summary, ticker: simple Hinglish in Roman script.
 Every field that starts with "say": natural spoken Hindi in DEVANAGARI ONLY. No Latin letters and no digits at all: write numbers as words and English words by sound (फ़ॉर्म, एग्ज़ाम, इग्नू). End sentences with the danda. 450 to 600 spoken words in total. Explain each point in 1 or 2 sentences so that a weak student can write the answer.
 The first sentence says who the video is for and what they get.
-"title": under 90 characters, starts with what students search. "summary": 3 or 4 sentences. "tags": 8 to 12. "thumbnail": top max 12, main max 20, sub max 24, pill max 18 characters.
+"title": under 90 characters, starts with what students search. "summary": 3 or 4 sentences. "tags": 8 to 12. "thumbnail": top max 12 characters (one or two big words such as RESULT), main max 20, sub max 24, pill max 18.
 HONESTY: only facts you are sure of; leave out the rest. Never say 100%, guaranteed, pakka, confirm aayega or leaked. Do not write any web address. Do not claim to be IGNOU."""
 def course_prompt(c, got):
-    ex = f'The exam is on {c["exam"].strftime("%d %B %Y")}.' if c['exam'] and c['exam'] >= now().date() else 'Do not mention an exam date.'
+    ex = 'Students of later sessions will watch this too, so never mention the date, month, year or session of a coming exam: not in the title, the slides, the ticker or the spoken text. Naming the old papers is fine.'
     return f"""{RULES}
 TOPIC: important questions for {c['code']} (sheet name: {c['name']}; if the papers print another name, use the papers' name). {ex}
 Attached are {len(got)} real IGNOU papers, in this order: {', '.join(g[0] for g in got)}.
@@ -228,6 +228,7 @@ def check(p):
         if not (60 if SHORT else 330) <= w <= (260 if SHORT else 800): bad.append(f'say has {w} words in total, needs 450 to 600')
         if p['slides'][0]['type'] != 'cover': bad.append('first slide must be cover')
         if len(p['title']) > 95: bad.append('title too long')
+        if 'important questions' in p['title'].lower() and WHEN.search(p['title']): bad.append('no month or year in the title')
         for k in ('top', 'main', 'sub', 'pill'): p['thumbnail'][k]
         text = json.dumps(p, ensure_ascii=False)
         for x in ('100%', 'guarantee', 'pakka', 'leaked', 'http', 'ignou.ac.in', 'गारंटी', 'पक्का'):
@@ -235,6 +236,35 @@ def check(p):
         p['summary'], p['questions'], p['tags'], p['ticker']
     except (KeyError, TypeError, AttributeError, IndexError) as x: bad.append(f'JSON shape is wrong: {type(x).__name__} {x}')
     return bad
+WHEN = re.compile(r'\s*(?:\bfor\s+)?\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+20\d\d(?:\s+(?:Exam|TEE)\b)?', re.I)
+HOOKS = [['इतना', 'ज़रूर', 'पढ़ लो'], ['ये सवाल', 'बार-बार', 'आए'], ['पेपर से', 'पहले', 'देख लो'], ['ये सवाल', 'मत', 'छोड़ना'], ['सबसे', 'ज़रूरी', 'सवाल'], ['कम समय में', 'पूरा', 'रिवीज़न']]
+def course_thumb(c):
+    """With the exam date until the exam, without it afterwards."""
+    d = c['exam'] if c['exam'] and c['exam'] >= now().date() else None
+    return {'top': c['code'], 'hook': HOOKS[sum(map(ord, c['code'])) % len(HOOKS)], 'green': 'Important Questions', 'seal': ['PYQ', 'BASED'],
+            'strip': f'EXAM: {d.day} {d:%b %Y}'.upper() if d else 'MOST IMPORTANT FOR ALL'}, 'Thumbnail: ' + (f'{d.day} {d:%b %Y}' if d else 'bina date')
+def other_thumb(t, news): return {'top': str(t['top'])[:14], 'hook': ['IGNOU का', 'नया', 'अपडेट'] if news else ['ये', 'ज़रूर', 'जान लो'], 'green': str(t['main'])[:24], 'strip': str(t['pill'])[:26], 'seal': ['NEW'] if news else ['TIPS']}
+def stale_thumbs(cs, codes, videos):
+    """Videos of this system whose thumbnail should now show another date, or none."""
+    out = []
+    for c in cs:
+        v = next((v for v in videos if v['id'] in c['link']), None) if c['link'] and c['code'] in codes and c['status'] in ('Posted', 'Scheduled') else None
+        if v and course_thumb(c)[1] not in c['note']: out.append((c, v))
+    return out
+def fresh_thumbs(yt, todo):
+    from googleapiclient.http import MediaFileUpload
+    for c, v in todo[:12]:
+        try:
+            t, state = course_thumb(c); r = frames({**config({'ticker': [], 'slides': []}, ''), 'thumbnail': t}, '--thumb')
+            if r.returncode: raise RuntimeError(r.stderr[-300:])
+            yt.thumbnails().set(videoId=v['id'], media_body=MediaFileUpload(f'{WORK}/out/thumbnail.png')).execute(num_retries=5)
+            if state.endswith('bina date') and WHEN.search(v['title']):       # the title loses the old session too
+                sn = yt.videos().list(part='snippet', id=v['id']).execute(num_retries=5)['items'][0]['snippet']
+                sn = {k: sn[k] for k in ('title', 'description', 'tags', 'categoryId', 'defaultLanguage', 'defaultAudioLanguage') if k in sn}
+                sn['title'] = ' '.join(WHEN.sub('', sn['title']).split()); yt.videos().update(part='snippet', body={'id': v['id'], 'snippet': sn}).execute(num_retries=5)
+            old = c['note'].split(' | Thumbnail:')[0]; sheet_write([['Sheet1', c['row'], 8, ' | '.join(x for x in (old if not old.startswith('Thumbnail:') else '', state) if x)]])
+            log('thumbnail changed:', c['code'], state)
+        except Exception as x: log('thumbnail not changed:', c['code'], type(x).__name__, str(x)[:200])
 def config(p, source):
     brand = {'name': 'IGNOU Important Questions', 'mark': 'IQ', 'photo': 'photo.jpg' if os.path.exists('photo.jpg') else '',
              'ticker': ['IGNOU Important Questions ko SUBSCRIBE kijiye'] + [str(x)[:60] for x in p['ticker'][:2]] + ['Guides: ideasforstartups.co']}
@@ -243,8 +273,8 @@ def config(p, source):
         s['heading'] = s.get('heading') or s.get('chapter') or ''
         if s['type'] in ('qa', 'cards'): s['source'] = source
         else: s.pop('source', None)
-    if all(len(x) <= 16 for x in sl[-1].get('lines', [])): sl[-1]['photo'] = True
-    return {'file': 'video', 'speed': 1.3, 'voice': 'hm_omega', 'brand': brand, 'thumbnail': p['thumbnail'], 'slides': sl}
+    if sl and all(len(x) <= 16 for x in sl[-1].get('lines', [])): sl[-1]['photo'] = True
+    return {'file': 'video', 'speed': 1.3, 'voice': 'hm_omega', 'brand': brand, 'thumbnail': p.get('look') or other_thumb({'top': '', 'main': '', 'pill': '', **p.get('thumbnail', {})}, False), 'slides': sl}
 def frames(cfg, *a):
     json.dump(cfg, open('video.json', 'w', encoding='utf-8'), ensure_ascii=False)
     for i in range(1 if a else 2):                   # the full render gets a second chance
@@ -354,6 +384,7 @@ def main(only_check=False):
             j = next((j for j, t in enumerate(topics, 1) if j > 1 and cell(t, 0) and (cell(t, 0) == cell(r, 1) or code_of(cell(t, 0)) and code_of(cell(t, 0)) == code_of(cell(r, 1)))), None)
             if j: cells += [['Topics', j, 3, 'Posted'], ['Topics', j, 4, link]]
     if cells: sheet_write(cells)
+    stale = stale_thumbs(cs, {code_of(cell(r, 1)) for r in lg[1:]}, videos) if yt else []
     planned = []                                     # posts another tool has scheduled, as written in Log
     for r in lg:
         for f in ('%d %b %Y, %I:%M %p', '%d %b %Y, %H:%M'):
@@ -362,9 +393,10 @@ def main(only_check=False):
             except ValueError: pass
     slot = free_slot(videos, planned)
     if only_check:
-        due = bool(slot or DRY or FORCE); log('Video due:', due)
+        due = bool(slot or DRY or FORCE or stale); log('Video due:', bool(slot), '| thumbnails to change:', len(stale))
         if os.environ.get('GITHUB_OUTPUT'): open(os.environ['GITHUB_OUTPUT'], 'a').write(f'due={str(due).lower()}\n')
         return
+    if stale and not DRY and not FORCE: fresh_thumbs(yt, stale)
     if not slot and not (DRY or FORCE): log('Next slots are already filled. Nothing to do.'); return
     slot = slot or now() + dt.timedelta(hours=2); log('Slot:', fmt(slot))
     # 2. what to make
@@ -423,7 +455,9 @@ def main(only_check=False):
                     if not n: sheet_write([['Topics', row, 3, 'Skip'], ['Topics', row, 5, 'IGNOU ki official jaankari nahi mili']]) if row else None; continue
                     facts, files = n
                 p = write_script(topic_prompt(name, facts), files, f'Jaankari {now():%d %b %Y} ko check ki gayi.')
-            source = json.load(open('video.json'))
+            source = json.load(open('video.json')); state = ''
+            if kind == 'course': source['thumbnail'], state = course_thumb(x)
+            else: source['thumbnail'] = other_thumb(p['thumbnail'], kind == 'news')
             r = frames(source); log(r.stdout[-1500:])
             if r.returncode: raise RuntimeError('render: ' + r.stderr[-500:])
         except Busy as e:
@@ -442,9 +476,9 @@ def main(only_check=False):
         json.dump(m, open(f'{out}/youtube.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
         if DRY: log('DRY RUN done:', m['title']); return
         if slot - now() < dt.timedelta(minutes=20): slot = now() + dt.timedelta(minutes=30)
-        vid = upload(yt, f'{out}/video.mp4', f'{out}/thumbnail.png', m, slot); link = 'https://www.youtube.com/watch?v=' + vid
+        vid, pic = upload(yt, f'{out}/video.mp4', f'{out}/thumbnail.png', m, slot); link = 'https://www.youtube.com/watch?v=' + vid
         cells = []
-        if kind == 'course' and x['row']: cells += [['Sheet1', x['row'], 5, 'Scheduled'], ['Sheet1', x['row'], 6, link], ['Sheet1', x['row'], 8, fmt(slot)]]
+        if kind == 'course' and x['row']: cells += [['Sheet1', x['row'], 5, 'Scheduled'], ['Sheet1', x['row'], 6, link], ['Sheet1', x['row'], 8, fmt(slot) + (f' | {state}' if pic else '')]]
         if row: cells += [['Topics', row, 3, 'Scheduled'], ['Topics', row, 4, link], ['Topics', row, 5, fmt(slot)]]
         logname = name
         sheet_write(cells, [[now().strftime('%d %b %Y'), logname, m['title'], fmt(slot), 'GitHub news' if kind == 'news' else 'GitHub', 'Scheduled', link]])
