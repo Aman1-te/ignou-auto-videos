@@ -1,9 +1,9 @@
 """Usage: python3 make_video.py VIDEO.json WORKDIR [--stills]
 Turns one JSON file into a narrated, branded 1080p MP4, a thumbnail and YouTube chapters."""
-import asyncio, glob, hashlib, html, json, os, re, shutil, subprocess, sys
+import asyncio, glob, hashlib, html, json, math, os, re, shutil, subprocess, sys
 import cv2, numpy as np, soundfile as sf
 
-V = json.load(open(sys.argv[1], encoding='utf-8')); W = os.path.abspath(sys.argv[2]); STILLS = '--stills' in sys.argv
+V = json.load(open(sys.argv[1], encoding='utf-8')); W = os.path.abspath(sys.argv[2]); STILLS = '--stills' in sys.argv; THUMB = '--thumb' in sys.argv      # --thumb: only the thumbnail
 BASE = os.path.dirname(os.path.abspath(sys.argv[1]))
 B = V['brand']; SPEED = V.get('speed', 1.3); VOICE = V.get('voice', 'hm_omega'); FPS = 30
 C = {'dark': '#10243E', 'light': '#FAF6EC', 'accent': '#F2A922', 'card': '#FFFDF7', **B.get('colors', {})}
@@ -71,6 +71,24 @@ def slide(s):
 JS = """i=>{document.querySelectorAll('[data-r]').forEach(x=>{x.classList.toggle('off',+x.dataset.r>i);x.classList.toggle('now',+x.dataset.r==i)});
 const bad=[];document.querySelectorAll('section *').forEach(x=>{if(x.closest('.badge')||x.matches('.src,.sp,.me'))return;const q=x.getBoundingClientRect();if(q.bottom>972||q.right>1830||x.scrollWidth>x.clientWidth+3&&x.clientWidth)bad.push(x.textContent.slice(0,50))});return bad}"""
 
+def thumb(t, mark, name, ph):
+    """The channel's own thumbnail look: white bar with the code, blue panel, white-red-green lines, red strip."""
+    sh = lambda c, d: f'color:{c};text-shadow:' + ','.join(f'{i}px {i}px 0 {d}' for i in range(1, 6)) + ',7px 9px 8px rgba(0,0,30,.45)'
+    red = "color:#F00D0D;-webkit-text-stroke:14px #fff;paint-order:stroke fill;filter:drop-shadow(5px 6px 0 #7d0000)"
+    line = ''.join(f'<span style="{red if i == 1 else sh("#fff", "#8d94a8")}">{e(x)}</span>' for i, x in enumerate(t['hook']) if x)
+    who = f'<img src="{ph}" style="width:150px;height:150px;border-radius:50%;object-fit:cover;border:7px solid #E31212">' if ph else f'<div style="width:112px;height:112px;border-radius:50%;background:#1F3FC4;border:7px solid #F2A922;color:#fff;font-size:62px;display:flex;align-items:center;justify-content:center;padding-top:10px">{e(mark)}</div><div style="font-size:33px;line-height:1;color:#1F3FC4">IMPORTANT<br><span style="color:#E31212">QUESTIONS</span></div>'
+    seal = f'''<svg width="196" height="176" viewBox="0 0 196 176"><path d="M0 104l58-12v46l-58 10 18-24zM196 104l-58-12v46l58 10-18-24z" fill="#B30909"/><polygon points="{' '.join(f"{98 + r * math.cos(a * 3.14159 / 20):.0f},{84 + r * math.sin(a * 3.14159 / 20):.0f}" for a in range(40) for r in [82 if a % 2 else 73])}" fill="#F2A922"/><circle cx="98" cy="84" r="60" fill="#8E0B0B" stroke="#FFE08A" stroke-width="4"/><text x="98" y="{80 if len(t['seal']) > 1 else 100}" text-anchor="middle" font-size="{58 if len(t['seal'][0]) < 3 else 44}" fill="#fff">{e(t['seal'][0])}</text>{f'<text x="98" y="114" text-anchor="middle" font-size="27" fill="#FFE08A">{e(t["seal"][1])}</text>' if len(t['seal']) > 1 else ''}</svg>'''
+    F = "font-family:'Baloo 2';font-weight:800;line-height:1;white-space:nowrap"
+    return f'''<div style="width:1280px;height:720px;position:relative;overflow:hidden;background:#fff;{F}">
+<div style="position:absolute;left:22px;top:0;height:182px;width:310px;display:flex;align-items:center;gap:12px">{who}</div>
+<div style="position:absolute;left:336px;top:0;width:716px;height:182px;display:flex;align-items:center;justify-content:center"><span class="fit" data-w="700" style="font-size:172px;padding-top:26px;color:#2F55E8;-webkit-text-stroke:3px #C81E1E;paint-order:stroke fill;text-shadow:3px 3px 0 #1b2f91,5px 5px 0 #1b2f91,8px 9px 6px rgba(0,0,0,.3)">{e(t['top'])}</span></div>
+<div style="position:absolute;right:14px;top:4px">{seal}</div>
+<div style="position:absolute;left:0;top:182px;width:1280px;height:408px;background:linear-gradient(#4A74F2,#3558DE);display:flex;flex-direction:column;align-items:center;justify-content:center">
+<span class="fit" data-w="1210" style="font-size:176px;height:196px;padding-top:28px;display:inline-flex;gap:34px">{line}</span>
+<span class="fit" data-w="1210" style="font-size:146px;height:176px;padding-top:30px;{sh('#1CFF2E', '#0a6b12')}">{e(t['green'])}</span></div>
+<div style="position:absolute;left:0;top:602px;width:1280px;height:118px;background:#FFE11A;display:flex;align-items:center;justify-content:center"><span class="fit" data-w="1010" style="font-size:106px;padding-top:20px;color:#E00B0B;text-shadow:2px 2px 0 #7d0000">{e(t['strip'])}</span></div></div>'''
+THUMB_FIT = "()=>document.querySelectorAll('.fit').forEach(x=>{let s=parseFloat(getComputedStyle(x).fontSize);while(x.getBoundingClientRect().width>+x.dataset.w&&s>40)x.style.fontSize=(s-=2)+'px'})"
+
 async def draw():
     from playwright.async_api import async_playwright
     async with async_playwright() as p:
@@ -80,21 +98,19 @@ async def draw():
         async def load(h, extra=''):
             f = os.path.join(TMP, 'p.html'); open(f, 'w', encoding='utf-8').write(f'<meta charset="utf-8"><style>{CSS}{extra}</style>{h}')
             await pg.goto('file://' + f); await pg.evaluate('document.fonts.ready')
-        for a, s in enumerate(V['slides']):
-            await load(slide(s))
-            for i in range(len(s['say'])):
-                bad += [f'slide {a + 1}: {x}' for x in await pg.evaluate(JS, i)]
-                await pg.screenshot(path=f'{TMP}/s{a}_{i}.png')
-        # The strip holds the text enough times to cover the screen plus one repeat.
-        one = ''.join(f'<span style="padding:0 36px">{e(x)}</span>●' for x in B['ticker'])
-        await load(f'<div class="tick"><span id="u" style="display:inline-block">{one}</span></div>')
-        u = round(await pg.evaluate("document.getElementById('u').getBoundingClientRect().width"))
-        await pg.set_viewport_size({'width': u, 'height': 64}); await pg.screenshot(path=f'{TMP}/tick.png')
+        if not THUMB:
+            for a, s in enumerate(V['slides']):
+                await load(slide(s))
+                for i in range(len(s['say'])):
+                    bad += [f'slide {a + 1}: {x}' for x in await pg.evaluate(JS, i)]
+                    await pg.screenshot(path=f'{TMP}/s{a}_{i}.png')
+            # The strip holds the text enough times to cover the screen plus one repeat.
+            one = ''.join(f'<span style="padding:0 36px">{e(x)}</span>●' for x in B['ticker'])
+            await load(f'<div class="tick"><span id="u" style="display:inline-block">{one}</span></div>')
+            u = round(await pg.evaluate("document.getElementById('u').getBoundingClientRect().width"))
+            await pg.set_viewport_size({'width': u, 'height': 64}); await pg.screenshot(path=f'{TMP}/tick.png')
         t = V['thumbnail']; ph = photo(); await pg.set_viewport_size({'width': 1280, 'height': 720})
-        await load(f'<div style="width:1280px;height:720px;position:relative;background:{C["dark"]};color:{C["light"]};font-family:\'Baloo 2\';font-weight:800;line-height:1.04;padding:48px 64px">'
-            + (f'<img src="{ph}" style="position:absolute;right:48px;bottom:48px;width:330px;height:330px;border-radius:50%;object-fit:cover;border:8px solid {C["accent"]}">' if ph else '')
-            + f'<div class="acc" style="font-size:88px">{e(t["top"])}</div><div id="m" style="font-size:150px;white-space:nowrap;display:inline-block">{e(t["main"])}</div><div style="font-size:84px">{e(t["sub"])}</div><div id="q" style="display:inline-block;white-space:nowrap;background:{C["accent"]};color:{C["dark"]};font-size:112px;padding:22px 44px 8px;border-radius:24px;margin-top:32px">{e(t["pill"])}</div></div>')
-        await pg.evaluate("ph=>{for(const [i,w] of [['m',1152],['q',ph?780:1152]]){const x=document.getElementById(i);let s=parseFloat(getComputedStyle(x).fontSize);while(x.offsetWidth>w&&s>40)x.style.fontSize=(s-=2)+'px'}}", bool(ph))
+        await load(thumb(t, B.get('mark', 'IQ'), B['name'], ph)); await pg.evaluate(THUMB_FIT)
         await pg.screenshot(path=f'{OUT}/thumbnail.png'); await b.close()
     if bad: raise SystemExit('Text does not fit, shorten it:\n' + '\n'.join(dict.fromkeys(bad)))
 
@@ -151,6 +167,7 @@ def render():
     open(f'{OUT}/chapters.txt', 'w', encoding='utf-8').write('\n'.join(chap)); print(o, f'{g / FPS:.1f}s'); print('\n'.join(chap))
 
 asyncio.run(draw())
+if THUMB: sys.exit()
 n = [cv2.resize(cv2.imread(f"{TMP}/s{a}_{len(s['say']) - 1}.png"), (960, 540), interpolation=cv2.INTER_AREA) for a, s in enumerate(V['slides'])]
 n.append(cv2.resize(cv2.imread(f'{OUT}/thumbnail.png'), (960, 540)));  n += [np.zeros_like(n[0])] * (len(n) % 2)
 cv2.imwrite(f'{OUT}/check.jpg', np.vstack([np.hstack(n[i:i + 2]) for i in range(0, len(n), 2)]))
