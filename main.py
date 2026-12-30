@@ -281,7 +281,19 @@ def frames(cfg, *a):
         r = subprocess.run([sys.executable, 'make_video.py', 'video.json', WORK, *a], capture_output=True, text=True)
         if not r.returncode: break
     return r
-def write_script(prompt, pdfs, source):
+YEAR_WORDS = {'बाईस': 2022, 'तेईस': 2023, 'चौबीस': 2024, 'पच्चीस': 2025, 'पचीस': 2025, 'छब्बीस': 2026, 'सत्ताईस': 2027, 'सत्ताइस': 2027, 'अट्ठाईस': 2028, 'अठाईस': 2028, 'अट्ठाइस': 2028}
+def wrong_years(p, topic, facts):
+    """A topic video may only name years that stand in the topic or in the official notice."""
+    text = json.dumps(p, ensure_ascii=False).replace('\u093c', '').replace('\u095b', 'ज'); ok = {int(y) for y in re.findall(r'(?<!\d)20\d\d(?!\d)', topic + ' ' + facts)}
+    ok |= {int(y) for a, b in re.findall(r'(?<!\d)(20\d\d)-(\d\d)(?!\d)', facts) for y in (a, '20' + b)}
+    seen = {int(y) for y in re.findall(r'(?<!\d)20\d\d(?!\d)', text)} | {YEAR_WORDS[w] for w in re.findall(r'दो\s*हजार\s+(\S+?)(?=[\s,।."])', text) if w in YEAR_WORDS}
+    bad = [f'the year {y} is not in the topic or the facts; use only {sorted(ok) or "no year at all"}' for y in sorted(seen - ok)]
+    for y in sorted({int(y) for y in re.findall(r'(?<!\d)20\d\d(?!\d)', topic)}):
+        if str(y) not in p['title']: bad.append(f'the title must name {y}')
+    return bad
+def write_script(prompt, pdfs, source, topic='', facts=None):
+    check = lambda p: globals()['check'](p) or (wrong_years(p, topic, facts) if facts is not None else [])
+    prompt = f'Today is {now():%d %B %Y}.\n' + prompt
     fix, p = '', None
     if SHORT: prompt += '\nTHIS IS A SHORT SAMPLE. Ignore the slide count, the order and the word count above: exactly 4 slides (cover, cards, one qa with 3 points, closing dark statement) and 110 to 160 spoken words in total.'
     for i in range(4):
@@ -290,7 +302,7 @@ def write_script(prompt, pdfs, source):
             r = frames(config(p, source), '--stills')
             if r.returncode: bad = [r.stderr.strip()[-700:]]
         if not bad:
-            q = gemini('You are a strict subject teacher. Check every factual statement in this video script against the attached material and your own knowledge. '
+            q = gemini(f'Today is {now():%d %B %Y}. Your own knowledge may be older than that. ' + ('' if facts is None else f'The official facts below are right and newer than what you know: never change a year, date or session that agrees with them, and never bring in one that is not there.\nTOPIC: {topic}\nFACTS:\n{facts}\n---\n') + 'You are a strict subject teacher. Check every factual statement in this video script against the attached material and your own knowledge. '
                        'Correct or remove anything wrong, doubtful or not in the papers, especially counts, dates, years, names and articles of law. Keep exactly the same JSON structure and fields, and every field that starts with "say" in Devanagari words only. '
                        'Return the whole corrected JSON object only.\n' + json.dumps(p, ensure_ascii=False), pdfs)
             if not check(q) and not frames(config(q, source), '--stills').returncode: return q
@@ -454,7 +466,7 @@ def main(only_check=False):
                     name, n = x, researched(x)
                     if not n: sheet_write([['Topics', row, 3, 'Skip'], ['Topics', row, 5, 'IGNOU ki official jaankari nahi mili']]) if row else None; continue
                     facts, files = n
-                p = write_script(topic_prompt(name, facts), files, f'Jaankari {now():%d %b %Y} ko check ki gayi.')
+                p = write_script(topic_prompt(name, facts), files, f'Jaankari {now():%d %b %Y} ko check ki gayi.', name, facts)
             source = json.load(open('video.json')); state = ''
             if kind == 'course': source['thumbnail'], state = course_thumb(x)
             else: source['thumbnail'] = other_thumb(p['thumbnail'], kind == 'news')
